@@ -56,6 +56,7 @@ from app.models.schemas import (
 from app.rag.answer_format import to_plain_text
 from app.rag.lexical_store import fold
 from app.rag.suggestions import suggest_followups
+from app.rag.support_mode import SUPPORT_LOG_PLACEHOLDER, is_support_message
 from app.services.admin_service import AdminService, NoteNotFoundError
 from app.services.api_key_service import ApiKeyNotFoundError, ApiKeyService, normalize_origin
 from app.services.auth_service import AuthError, AuthService, is_public_auth_key
@@ -498,6 +499,9 @@ def _log_chat(supabase, question: str, result: dict[str, Any], user_email: str |
         "grounded": result["grounded"],
         "citations": result["citations"],
     }
+    if is_support_message(question):
+        # Người dùng đang chia sẻ cảm xúc với trợ lý: nhật ký mà quản trị đọc được không lưu nội dung, chỉ ghi nhận có một lượt như vậy.
+        row = {"question": SUPPORT_LOG_PLACEHOLDER, "answer": SUPPORT_LOG_PLACEHOLDER, "grounded": result["grounded"], "citations": []}
     try:
         if user_email and _CHAT_LOGS_HAS_USER is not False:
             try:

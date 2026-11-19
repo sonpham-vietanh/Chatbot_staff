@@ -11,6 +11,9 @@ from app.models.schemas import MAX_HISTORY_ITEMS
 from app.rag.answer_format import clean_markdown, to_plain_text
 from app.rag.embeddings import ZeroEmbeddingProvider, build_embedding_provider
 from app.rag.lexical_store import LexicalStore, fold
+from app.rag.support_mode import (
+    EXCERPT_BOOST, EXCERPT_PREFIX, MAX_EXCERPTS, META_HEADINGS, META_TITLE_PREFIXES, SUPPORT_CONTEXT_LIMIT, SUPPORT_QUERY_TERMS, is_company_question, is_support_message,
+)
 from app.rag.prompt_builder import (
     FALLBACK_ANSWER, MISSING_DOC_RE, OFF_TOPIC_ANSWER, VN_TZ, WEEKDAYS, build_condense_prompt,
 )
@@ -39,6 +42,7 @@ from app.services.wiki_sync_service import WikiSyncService
 logger = logging.getLogger(__name__)
 
 WEAK_LEXICAL_SCORE = 0.4
+HR_PAGE_BOOST = 1.3
 _FILLER = r"(?:\s+(?:may|bao nhieu|nao|gi|the nao|vay|a|nhi|nhe|nha|roi|ha))*"
 _END = r"[\s,!.?]*$"
 NO_DOCUMENT_QUESTION = re.compile(
@@ -190,7 +194,18 @@ class AdvancedRAGPipeline:
     def retrieve(self, question: str, history: list[dict] | None = None) -> list[dict[str, Any]]:
         """Tim kiem KHONG loc theo phong ban - moi nhan vien deu co quyen biet toan bo
         noi dung da duoc duyet vao wiki (chinh sach cua truong, khong phai gioi han ky thuat)."""
-        return self._retrieve_standalone(self._standalone_question(question, history))
+        standalone = self._standalone_question(question, history)
+        if is_support_message(question, history):
+            return self._retrieve_support(standalone)
+        return self._prefer_company_pages(question, self._hide_excerpts(self._retrieve_standalone(standalone)))
+
+    @staticmethod
+    def _prefer_company_pages(question: str, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Câu hỏi về quy định nội bộ (chấm công, phép, lương...) ưu tiên trang nhân sự: kho sách giáo dục lớn dần và có chữ trùng
+        ("chấm điểm" với "chấm công") nên có thể chen lên đầu."""
+        if not is_company_question(question):
+            return results
+        return sorted(results, key=lambda item: -(item["score"] * (HR_PAGE_BOOST if item["metadata"].get("department") == "HR" else 1.0)))
 
     def _retrieve_standalone(self, standalone: str) -> list[dict[str, Any]]:
         standalone = self._with_synonyms(standalone)
@@ -198,6 +213,40 @@ class AdvancedRAGPipeline:
         if self.lexical and (not results or results[0]["score"] < WEAK_LEXICAL_SCORE) and not NO_DOCUMENT_QUESTION.match(fold(standalone)):
             results = self._expand_and_merge(standalone, results)
         return results
+
+    @staticmethod
+    def _is_excerpt(item: dict[str, Any]) -> bool:
+        return str(item["metadata"].get("title") or "").startswith(EXCERPT_PREFIX)
+
+    def _hide_excerpts(self, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Các trang trích nguyên văn sách chỉ phục vụ chế độ đồng hành cảm xúc; câu hỏi quy định thường không được lấy chúng."""
+        return [item for item in results if not self._is_excerpt(item)]
+
+    @staticmethod
+    def _is_meta(item: dict[str, Any]) -> bool:
+        """Trang mục lục / tổng quan / tóm tắt nguồn: điểm khớp từ khoá rất cao nhưng không có gì để nói với người đang căng thẳng."""
+        meta = item["metadata"]
+        return str(meta.get("title") or "").startswith(META_TITLE_PREFIXES) or any(h in str(meta.get("heading") or "") for h in META_HEADINGS)
+
+    def _retrieve_support(self, standalone: str) -> list[dict[str, Any]]:
+        """Chế độ đồng hành: tìm theo chính lời người dùng rồi tìm thêm với từ khoá về sức khoẻ tinh thần của giáo viên (người dùng nói "tôi chán"
+        nhưng sách viết "kiệt sức", "quá tải"), gộp lấy điểm cao nhất. Đoạn trích sách giữ nguyên giọng và câu chuyện của tác giả nên được cộng nhẹ điểm
+        (tối đa MAX_EXCERPTS đoạn); trang mục lục / tổng quan bị bỏ."""
+        top_k = self.settings.top_k
+        merged: dict[str, dict[str, Any]] = {}
+        for query in (standalone, f"{standalone} {SUPPORT_QUERY_TERMS}"):
+            for item in self.vector_store.search(query, top_k):
+                if not self._is_meta(item) and (item["id"] not in merged or item["score"] > merged[item["id"]]["score"]):
+                    merged[item["id"]] = item
+        boosted = sorted(merged.values(), key=lambda item: -(item["score"] * (EXCERPT_BOOST if self._is_excerpt(item) else 1.0)))
+        chosen, excerpts = [], 0
+        for item in boosted:
+            if self._is_excerpt(item):
+                if excerpts >= MAX_EXCERPTS:
+                    continue
+                excerpts += 1
+            chosen.append(item)
+        return chosen[:top_k]
 
     @staticmethod
     def _with_synonyms(query: str) -> str:
@@ -266,6 +315,8 @@ class AdvancedRAGPipeline:
         history = (history or [])[-MAX_HISTORY_ITEMS:]
         results = self.retrieve(question, history)
         grounded_seeds = [item for item in results if item["score"] >= self.settings.min_relevance_score]
+        if is_support_message(question, history):
+            grounded_seeds = grounded_seeds[:SUPPORT_CONTEXT_LIMIT]  # chia sẻ cảm xúc cần vài đoạn đúng ý, không phải cả chục đoạn
         return history, results, grounded_seeds
 
     def chat(self, question: str, history: list[dict] | None = None,
@@ -321,11 +372,15 @@ class AdvancedRAGPipeline:
         citations = self._parse_citations(answer, results) if grounded_seeds else []
         # Chỉ báo HR bổ sung tài liệu khi thật sự thiếu: không có câu trả lời, hoặc mô hình báo thiếu mà không dẫn được nguồn nào.
         # Đã trả lời được bằng tài liệu (dù thiếu chi tiết phụ) thì không tạo note để hàng đợi HR không bị nhiễu.
-        if (is_fallback or (missing_docs and not citations)) and self._worth_recording(question):
+        if (is_fallback or (missing_docs and not citations)) and self._worth_recording(question) and not is_support_message(question, history):  # không biến lời tâm sự thành phiếu cho HR
             self._spawn(self._record_missing_doc, question, history, asker_department)
         if is_fallback:
             return {"answer": FALLBACK_ANSWER, "grounded": False, "citations": []}
-        return {"answer": display_answer, "grounded": bool(citations), "citations": citations}
+        if is_support_message(question, history):
+            citations_shown: list = []  # trò chuyện đồng hành: không hiện khung "Nguồn" (chỉ câu hỏi quy định mới cần dẫn nguồn)
+        else:
+            citations_shown = citations
+        return {"answer": display_answer, "grounded": bool(citations), "citations": citations_shown}
 
     @staticmethod
     def _spawn(target, *args) -> None:

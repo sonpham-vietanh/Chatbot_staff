@@ -7,6 +7,7 @@ from abc import ABC, abstractmethod
 import httpx
 
 from app.rag.prompt_builder import FALLBACK_ANSWER, build_prompt
+from app.rag.support_mode import SUPPORT_TEMPERATURE, is_support_message
 
 
 logger = logging.getLogger(__name__)
@@ -179,7 +180,7 @@ class OpenAICompatibleLLMProvider(LLMProvider):
         """Như `answer` nhưng dùng `stream: true`, yield từng mẩu chữ khi model sinh ra. Không thử lại 429 ở đây
         (đã lỡ giữ kết nối); lỗi ném LLMError để lớp dự phòng chuyển phương án nếu chưa có chữ nào."""
         payload = {"model": self.model, "messages": [{"role": "user", "content": build_prompt(question, contexts, history, asker)}],
-                   "temperature": 0.0, "max_tokens": 2000, "stream": True}
+                   "temperature": SUPPORT_TEMPERATURE if is_support_message(question, history) else 0.0, "max_tokens": 2000, "stream": True}
         got_any = False
         with self._slots:
             try:
@@ -233,7 +234,8 @@ class OpenAICompatibleLLMProvider(LLMProvider):
         return "".join(parts)
 
     def answer(self, question: str, contexts: list[dict], history: list[dict] | None = None, asker: str | None = None) -> str:
-        text = self._chat([{"role": "user", "content": build_prompt(question, contexts, history, asker)}], 2000, 0.0, 90)  # 0.0: cùng câu hỏi cho cùng kết luận
+        text = self._chat([{"role": "user", "content": build_prompt(question, contexts, history, asker)}], 2000,
+                          SUPPORT_TEMPERATURE if is_support_message(question, history) else 0.0, 90)  # 0.0: cùng câu hỏi cho cùng kết luận; chế độ đồng hành cần giọng tự nhiên hơn
         return text or FALLBACK_ANSWER
 
     def complete_strict(self, prompt: str, max_tokens: int = 200) -> str:

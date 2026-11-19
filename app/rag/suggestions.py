@@ -6,6 +6,7 @@ from __future__ import annotations
 from difflib import SequenceMatcher
 
 from app.rag.lexical_store import fold
+from app.rag.support_mode import EMOTION_TERMS, OVERLOAD_SUGGESTION, OVERLOAD_TERMS, SUPPORT_SUGGESTIONS, is_support_message
 
 TOPICS: list[tuple[tuple[str, ...], list[str]]] = [
     (("ket hon", "dam cuoi", "hon le", "vbi", " cuoi "), ["Gia đình có tang thì được nghỉ mấy ngày?", "Hỗ trợ hôn lễ gồm những gì?", "Nghỉ phép năm được mấy ngày?", "Xin nghỉ phép gửi cho ai và báo trước bao lâu?"]),
@@ -44,6 +45,13 @@ def suggest_followups(question: str, answer: str = "", limit: int = 3) -> list[s
     Câu trả lời chỉ dùng khi câu hỏi không khớp chủ đề nào (câu hỏi nối tiếp kiểu "còn giáo viên thì sao?"), và chỉ lấy chủ đề nổi nhất
     của nó — câu trả lời nhắc nhiều thứ (lương, phép...) nên trộn hết các chủ đề đó thì gợi ý lạc đề. Không có chủ đề nào mới dùng câu mặc định."""
     asked = fold(question)
+    answer_is_emotional = any(term in f" {fold(answer)} " for term in EMOTION_TERMS[:20])
+    if is_support_message(question) or (answer_is_emotional and not _topic_pools(f" {asked} ")):
+        # Người đang chia sẻ cảm xúc không cần gợi ý nghỉ phép, thưởng Tết: gợi ý tiếp tục lắng nghe và các việc nhỏ làm được.
+        chips = list(SUPPORT_SUGGESTIONS)
+        if any(term in f" {asked} {fold(answer)} " for term in OVERLOAD_TERMS):
+            chips[-1] = OVERLOAD_SUGGESTION
+        return [item for item in chips if not _same_question(item, asked)][:limit]
     pools = _topic_pools(f" {asked} ")
     if not pools:
         pools = _topic_pools(f" {fold(answer)} ")[:1]

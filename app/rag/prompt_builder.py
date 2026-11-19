@@ -1,6 +1,8 @@
 import re
 from datetime import datetime, timedelta, timezone
 
+from app.rag.support_mode import build_support_prompt, is_support_message
+
 MISSING_DOC_MARKER = "[THIẾU_TÀI_LIỆU]"
 MISSING_DOC_RE = re.compile(r"\*{0,2}\[\s*THIẾU[_ ]TÀI[_ ]LIỆU\s*\]\*{0,2}", re.IGNORECASE)
 FALLBACK_ANSWER = "Tôi chưa tìm thấy quy định được phê duyệt cho nội dung này. Vui lòng liên hệ phòng ban phụ trách."
@@ -109,4 +111,5 @@ def build_prompt(question: str, contexts: list[dict], history: list[dict] | None
         )
         history_text = f"\n\nLỊCH SỬ HỘI THOẠI (chỉ để hiểu ngữ cảnh câu hỏi nối tiếp, không phải nguồn dữ liệu mới):\n{turns}"
     asker_text = (f"\n\nNGƯỜI HỎI (thông tin công việc của chính người đang hỏi, lấy từ danh bạ nhân sự):\n{asker}" if asker else "")
-    return f"{SYSTEM_PROMPT}{EXTRA_RULES}\n{today_notice()}{asker_text}{history_text}\n\nCONTEXT:\n{context_text}\n\nQUESTION:\n{question}"
+    rules = build_support_prompt(MISSING_DOC_MARKER) if is_support_message(question, history) else f"{SYSTEM_PROMPT}{EXTRA_RULES}"
+    return f"{rules}\n{today_notice()}{asker_text}{history_text}\n\nCONTEXT:\n{context_text}\n\nQUESTION:\n{question}"
